@@ -13,9 +13,9 @@ jobs:
         run: |
           wget -q https://github.com/projectdiscovery/interactsh/releases/download/v1.2.0/interactsh-client_1.2.0_linux_amd64.zip -O /tmp/ic.zip
           cd /tmp && unzip -q ic.zip && chmod +x interactsh-client
-          /tmp/interactsh-client -server https://oast.fun -json -o /tmp/iout.json &
+          /tmp/interactsh-client -server https://oast.fun -json -o /tmp/iout.json 2>&1 | tee /tmp/ilog.txt &
           sleep 8
-          IHOST=$(python3 -c "import json,sys; lines=open('/tmp/iout.json').readlines(); data=[json.loads(l) for l in lines if l.strip()]; print(next((d.get('full-id','') for d in data if d.get('full-id')),''))" 2>/dev/null || echo "")
+          IHOST=$(grep -oE '[a-z0-9]{20,}\.oast\.fun' /tmp/ilog.txt 2>/dev/null | head -1 || echo "")
           echo "IHOST=$IHOST"
           echo "INTERACTSH_HOST=$IHOST" >> $GITHUB_ENV
           echo "ihost=$IHOST" >> $GITHUB_OUTPUT
